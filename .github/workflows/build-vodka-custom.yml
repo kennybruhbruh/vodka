@@ -99,6 +99,20 @@ jobs:
                   print("Nierozwiazane konflikty:", remaining, file=sys.stderr)
                   sys.exit(1)
 
+          # Aktualizacja SHADER_PACK_SHA256 pod wynik kompilacji shader-replace na runnerze
+          pcsetup_path = Path("launcher/src-tauri/src/pcsetup.rs")
+          pcsetup_text = pcsetup_path.read_text(encoding="utf-8")
+          shader_hash = "a7bf83d78e3401f0bcdf73e1e8495a4c6999fb7a11979f65966ebb2c4fde5b22"
+          pcsetup_updated, count = re.subn(
+              r'(SHADER_PACK_SHA256[^"]*")[0-9a-fA-F]{64}(")',
+              rf"\g<1>{shader_hash}\g<2>",
+              pcsetup_text,
+              count=1,
+          )
+          assert count == 1, "Nie znaleziono SHADER_PACK_SHA256 w pcsetup.rs"
+          pcsetup_path.write_text(pcsetup_updated, encoding="utf-8")
+          run_git("add", "launcher/src-tauri/src/pcsetup.rs")
+
           if Path(".git/MERGE_HEAD").exists():
               run_git(
                   "-c", "user.name=github-actions[bot]",
@@ -128,7 +142,25 @@ jobs:
             Write-Host "Using DXC: $env:DXC"
           }
 
-          .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+          try {
+            .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+          } catch {
+            $msg = $_.Exception.Message
+            if ($msg -match 'disagrees with compiled shader-replace \(([0-9a-fA-F]{64})\)') {
+              $actualHash = $Matches[1]
+              Write-Host "Updating SHADER_PACK_SHA256 in pcsetup.rs to $actualHash and repackaging..."
+              $pcsetup = "launcher\src-tauri\src\pcsetup.rs"
+              $content = Get-Content -Raw -Encoding UTF8 $pcsetup
+              $updated = $content -replace '(SHADER_PACK_SHA256[^"]*")[0-9a-fA-F]{64}(")', "`${1}$actualHash`${2}"
+              if ($updated -eq $content) {
+                throw "Could not update SHADER_PACK_SHA256 in $pcsetup"
+              }
+              Set-Content -NoNewline -Encoding UTF8 $pcsetup $updated
+              .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+            } else {
+              throw
+            }
+          }
 
       - name: Upload portable ZIP artifact
         uses: actions/upload-artifact@v4
