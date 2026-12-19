@@ -1,0 +1,140 @@
+name: "Build VODKA Custom (v0.8.1 + DualSense #3451)"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge v0.8.1 with DualSense PR #3451
+        shell: python
+        run: |
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          upstream = "https://github.com/skuza-oss/vodka.git"
+
+          def run_git(*args, check=True):
+              return subprocess.run(["git", *args], check=check)
+
+          run_git("fetch", upstream, "refs/tags/v0.8.1:refs/tags/v0.8.1", "--force")
+          run_git("fetch", upstream, "pull/3451/head:pr-3451", "--force")
+          run_git("checkout", "v0.8.1")
+
+          merge = run_git("merge", "--no-commit", "--no-ff", "pr-3451", check=False)
+          if merge.returncode != 0:
+              unmerged = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+              ).splitlines()
+
+              if "README.md" in unmerged:
+                  run_git("checkout", "--ours", "README.md")
+                  run_git("add", "README.md")
+
+              conflict_re = re.compile(
+                  r"^<<<<<<<[^\n]*\r?\n(.*?)^=======\r?\n(.*?)^>>>>>>>[^\n]*",
+                  re.DOTALL | re.MULTILINE,
+              )
+
+              if "launcher/src/render.ts" in unmerged:
+                  render_path = Path("launcher/src/render.ts")
+                  render_text = render_path.read_text(encoding="utf-8")
+                  render_replacement = "\n".join([
+                      "  // Only VODKA's own reader applies these. SDL keeps the pad to itself.",
+                      "  if (state.config.launch.dsInput === 'sdl' && [",
+                      "    'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsFullPower', 'dsBtHaptics', 'dsSpeaker', 'dsSpeakerGain', 'dsHeadphoneGain', 'dsPoliceRadio',",
+                      "  ].includes(key)) {",
+                      "    return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }",
+                      "  }",
+                      "  if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {",
+                      "    return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }",
+                  ])
+                  render_text, count = conflict_re.subn(render_replacement, render_text, count=1)
+                  assert count == 1 and "<<<<<<<" not in render_text, f"Unexpected conflicts in render.ts ({count})"
+                  render_path.write_text(render_text, encoding="utf-8")
+                  run_git("add", "launcher/src/render.ts")
+
+              if "launcher/src/locales/ja.ts" in unmerged:
+                  ja_path = Path("launcher/src/locales/ja.ts")
+                  ja_text = ja_path.read_text(encoding="utf-8")
+
+                  def merge_locale(match):
+                      seen = set()
+                      merged = []
+                      closing = []
+                      for line in match.group(1).splitlines() + match.group(2).splitlines():
+                          stripped = line.strip()
+                          if stripped in ("}", "};", "} as const", "} as const;"):
+                              if not closing:
+                                  closing.append(line)
+                              continue
+                          m = re.match(r'^\s*"((?:[^"\\]|\\.)*)"\s*:', line)
+                          if m:
+                              if m.group(1) in seen:
+                                  continue
+                              seen.add(m.group(1))
+                              if not line.rstrip().endswith(","):
+                                  line = line.rstrip() + ","
+                          merged.append(line)
+                      merged.extend(closing)
+                      return "\n".join(merged)
+
+                  ja_text, count = conflict_re.subn(merge_locale, ja_text)
+                  assert count >= 1 and "<<<<<<<" not in ja_text, f"Failed to resolve ja.ts ({count})"
+                  ja_path.write_text(ja_text, encoding="utf-8")
+                  run_git("add", "launcher/src/locales/ja.ts")
+
+              remaining = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+              ).splitlines()
+              if remaining:
+                  print("Nierozwiazane konflikty:", remaining, file=sys.stderr)
+                  sys.exit(1)
+
+          if Path(".git/MERGE_HEAD").exists():
+              run_git(
+                  "-c", "user.name=github-actions[bot]",
+                  "-c", "user.email=github-actions[bot]@users.noreply.github.com",
+                  "commit", "-m", "Merge DualSense PR #3451 into v0.8.1",
+              )
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm 11
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11"
+
+      - name: Build portable release (vodka.exe + vodka-launcher.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($dxc) {
+            $env:DXC = $dxc.FullName
+            Write-Host "Using DXC: $env:DXC"
+          }
+
+          .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-081-dualsense-win64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
